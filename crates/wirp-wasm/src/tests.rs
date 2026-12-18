@@ -20,7 +20,7 @@ fn build_test_q4_k_block(seed: u8) -> [u8; 144] {
     raw[0..2].copy_from_slice(&d);
     raw[2..4].copy_from_slice(&dmin);
     for i in 0..12 {
-        raw[4 + i] = seed.wrapping_mul(17).wrapping_add(i as u8 * 13);
+        raw[4 + i] = seed.wrapping_mul(17).wrapping_add((i as u8).wrapping_mul(13));
     }
     for i in 0..128 {
         raw[16 + i] = seed.wrapping_mul(31).wrapping_add((i as u8).wrapping_mul(7));
@@ -33,13 +33,13 @@ fn build_test_q5_k_block(seed: u8) -> [u8; 176] {
     raw[0..2].copy_from_slice(&f32_to_f16(0.04).to_le_bytes());
     raw[2..4].copy_from_slice(&f32_to_f16(0.015).to_le_bytes());
     for i in 0..12 {
-        raw[4 + i] = seed.wrapping_mul(19).wrapping_add(i as u8 * 11);
+        raw[4 + i] = seed.wrapping_mul(19).wrapping_add((i as u8).wrapping_mul(11));
     }
     for i in 0..32 {
-        raw[16 + i] = seed.wrapping_mul(23).wrapping_add(i as u8 * 5);
+        raw[16 + i] = seed.wrapping_mul(23).wrapping_add((i as u8).wrapping_mul(5));
     }
     for i in 0..128 {
-        raw[48 + i] = seed.wrapping_mul(29).wrapping_add(i as u8 * 9);
+        raw[48 + i] = seed.wrapping_mul(29).wrapping_add((i as u8).wrapping_mul(9));
     }
     raw
 }
@@ -47,10 +47,10 @@ fn build_test_q5_k_block(seed: u8) -> [u8; 176] {
 fn build_test_q6_k_block(seed: u8) -> [u8; 210] {
     let mut raw = [0u8; 210];
     for i in 0..128 {
-        raw[i] = seed.wrapping_mul(13).wrapping_add(i as u8 * 3);
+        raw[i] = seed.wrapping_mul(13).wrapping_add((i as u8).wrapping_mul(3));
     }
     for i in 0..64 {
-        raw[128 + i] = seed.wrapping_mul(7).wrapping_add(i as u8 * 17);
+        raw[128 + i] = seed.wrapping_mul(7).wrapping_add((i as u8).wrapping_mul(17));
     }
     for i in 0..16 {
         raw[192 + i] = ((i as i8) - 8) as u8;

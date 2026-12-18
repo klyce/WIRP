@@ -644,6 +644,49 @@ fn main(
 }
 `;
 
+export const SHADER_RMSNORM_INPLACE = /* wgsl */ `
+struct Params {
+  n: u32,
+  n_heads: u32,
+  eps: f32,
+  _pad: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
+
+var<workgroup> wg_ss: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>
+) {
+  let head = wg_id.x;
+  if (head >= params.n_heads) { return; }
+  let lid = local_id.x;
+  let n = params.n;
+  let base = head * n;
+
+  var ss: f32 = 0.0;
+  for (var i = lid; i < n; i = i + 64u) {
+    let v = x[base + i];
+    ss += v * v;
+  }
+  wg_ss[lid] = ss;
+  workgroupBarrier();
+  for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+    if (lid < s) { wg_ss[lid] = wg_ss[lid] + wg_ss[lid + s]; }
+    workgroupBarrier();
+  }
+  let inv_rms = inverseSqrt(wg_ss[0] / f32(n) + params.eps);
+  for (var i = lid; i < n; i = i + 64u) {
+    x[base + i] = x[base + i] * inv_rms * w[i];
+  }
+}
+`;
+
 export const SHADER_ROPE_AND_KV = /* wgsl */ `
 struct Params {
   n_heads: u32,
@@ -754,10 +797,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read> k_cache: array<f32>;
 @group(0) @binding(2) var<storage, read> v_cache: array<f32>;
 @group(0) @binding(3) var<storage, read_write> out: array<f32>;
-@group(0) @binding(4) var<uniform> params: Params;
+@group(0) @binding(4) var<storage, read_write> scores: array<f32>;
+@group(0) @binding(5) var<uniform> params: Params;
 
-// Workgroup reduction for online-softmax Flash-style single-query GQA attention!
-var<workgroup> wg_scores: array<f32, 4096>;
+// Only 256 bytes of workgroup memory (well under every GPU's 16 KB limit, any context length!)
 var<workgroup> wg_tmp: array<f32, 64>;
 
 @compute @workgroup_size(64, 1, 1)
@@ -775,6 +818,7 @@ fn main(
   let kv_h = h / kv_mul;
   let q_off = h * hd;
   let kv_head_base = kv_h * params.max_seq_len * hd;
+  let score_base = h * params.max_seq_len;
 
   // 1. Compute attention scores across all cached positions [0..seq_len)
   var local_max: f32 = -3.402823e38;
@@ -785,7 +829,7 @@ fn main(
       dot += q[q_off + d] * k_cache[k_off + d];
     }
     let s = dot * params.scale;
-    wg_scores[t] = s;
+    scores[score_base + t] = s;
     local_max = max(local_max, s);
   }
 
@@ -796,12 +840,13 @@ fn main(
     workgroupBarrier();
   }
   let max_score = wg_tmp[0];
+  storageBarrier();
 
   // 2. Exponentiate & sum
   var local_sum: f32 = 0.0;
   for (var t = lid; t < seq_len; t = t + 64u) {
-    let e = exp(wg_scores[t] - max_score);
-    wg_scores[t] = e;
+    let e = exp(scores[score_base + t] - max_score);
+    scores[score_base + t] = e;
     local_sum += e;
   }
 
@@ -812,12 +857,13 @@ fn main(
     workgroupBarrier();
   }
   let inv_sum = 1.0 / wg_tmp[0];
+  storageBarrier();
 
   // 3. Weighted sum of V vectors (each thread computes one or more head_dim elements!)
   for (var d = lid; d < hd; d = d + 64u) {
     var val: f32 = 0.0;
     for (var t: u32 = 0u; t < seq_len; t = t + 1u) {
-      val += (wg_scores[t] * inv_sum) * v_cache[kv_head_base + t * hd + d];
+      val += (scores[score_base + t] * inv_sum) * v_cache[kv_head_base + t * hd + d];
     }
     out[q_off + d] = val;
   }

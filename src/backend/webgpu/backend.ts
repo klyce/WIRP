@@ -1,9 +1,10 @@
 /**
  * WIRP WebGPU Compute Backend.
  *
- * Uploads raw quantized GGUF tensors straight into GPU storage buffers and
- * executes the entire transformer forward pass in a single GPU command buffer
- * submission per token (zero CPU-GPU roundtrips between layers!).
+ * Uploads raw quantized GGUF tensors straight into GPU storage buffers,
+ * pre-caches every GPU bind group once at load time (zero per-token allocations),
+ * and executes the entire transformer forward pass in a single GPU command buffer
+ * submission per token.
  */
 
 import { GGMLType, ModelArchConfig, TensorKind } from '../../gguf/types';
@@ -15,12 +16,13 @@ import {
   SHADER_MATVEC_F32,
   SHADER_MATVEC_Q4_0,
   SHADER_MATVEC_Q4_1,
-  SHADER_MATVEC_Q5_0,
   SHADER_MATVEC_Q4_K,
+  SHADER_MATVEC_Q5_0,
   SHADER_MATVEC_Q5_K,
   SHADER_MATVEC_Q6_K,
   SHADER_MATVEC_Q8_0,
   SHADER_RMSNORM,
+  SHADER_RMSNORM_INPLACE,
   SHADER_ROPE_AND_KV,
   SHADER_SWIGLU,
 } from './shaders';
@@ -31,6 +33,13 @@ interface GpuWeightMatrix {
   qtype: GGMLType;
   rows: number;
   cols: number;
+}
+
+interface CompiledDispatch {
+  pipeline: GPUComputePipeline;
+  bindGroup: GPUBindGroup;
+  x: number;
+  y: number;
 }
 
 interface GpuLayer {
@@ -63,7 +72,6 @@ export class WebGPUBackend implements InferenceBackend {
   private pipelines = new Map<string, GPUComputePipeline>();
   private allBuffers: GPUBuffer[] = [];
 
-  // Host-side embedding bytes for fast zero-shader token lookup -> single writeBuffer(x)
   private tokEmbRaw: Uint8Array | null = null;
   private tokEmbType: GGMLType = GGMLType.Q4_K;
   private tokEmbGpu: GpuWeightMatrix | null = null;
@@ -78,17 +86,23 @@ export class WebGPUBackend implements InferenceBackend {
   private bufQ!: GPUBuffer;
   private bufK!: GPUBuffer;
   private bufV!: GPUBuffer;
+  private bufScores!: GPUBuffer;
   private bufHb!: GPUBuffer;
   private bufHb2!: GPUBuffer;
   private bufLogits!: GPUBuffer;
   private bufReadback!: GPUBuffer;
+  private ropeUniform!: GPUBuffer;
+  private gqaUniform!: GPUBuffer;
+
   private hostEmbRow!: Float32Array;
   private lastLogits: Float32Array | null = null;
   private rngState = 0x123456789abcdef0n;
 
-  // Dynamic uniform pool (ring of small uniform buffers for a single command encoder)
   private uniformCache = new Map<string, GPUBuffer>();
-  private perStepUniforms: GPUBuffer[] = [];
+
+  // Pre-compiled dispatch graphs (built once in finalizeModel -> zero GC per token!)
+  private bodyDispatches: CompiledDispatch[] = [];
+  private headDispatches: CompiledDispatch[] = [];
 
   public async initModel(config: ModelArchConfig): Promise<void> {
     if (typeof navigator === 'undefined' || !navigator.gpu) {
@@ -111,11 +125,15 @@ export class WebGPUBackend implements InferenceBackend {
       },
     });
 
+    this.device.addEventListener('uncapturederror', (ev) => {
+      console.error('[WIRP WebGPU uncaptured error]', (ev as GPUUncapturedErrorEvent).error?.message);
+    });
+
     this.config = config;
     this.hostEmbRow = new Float32Array(config.hiddenSize);
-    this.compilePipelines();
+    await this.compilePipelines();
 
-    // Allocate reusable activation scratch buffers
+    // Allocate reusable activation & attention score buffers
     const qDim = config.nHeads * config.headDim;
     const kvDim = config.nKvHeads * config.headDim;
     const rwStorage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
@@ -126,6 +144,7 @@ export class WebGPUBackend implements InferenceBackend {
     this.bufQ = this.createBuf(qDim * 4, rwStorage);
     this.bufK = this.createBuf(kvDim * 4, rwStorage);
     this.bufV = this.createBuf(kvDim * 4, rwStorage);
+    this.bufScores = this.createBuf(config.nHeads * config.contextLength * 4, rwStorage);
     this.bufHb = this.createBuf(config.intermediateSize * 4, rwStorage);
     this.bufHb2 = this.createBuf(config.intermediateSize * 4, rwStorage);
     this.bufLogits = this.createBuf(config.vocabSize * 4, rwStorage);
@@ -133,6 +152,8 @@ export class WebGPUBackend implements InferenceBackend {
       config.vocabSize * 4,
       GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     );
+    this.ropeUniform = this.createBuf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    this.gqaUniform = this.createBuf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
 
     const kvBytes = config.nKvHeads * config.contextLength * config.headDim * 4;
     this.layers = [];
@@ -145,7 +166,6 @@ export class WebGPUBackend implements InferenceBackend {
   }
 
   private createBuf(byteSize: number, usage: GPUBufferUsageFlags): GPUBuffer {
-    // WebGPU requires buffer sizes to be multiples of 4
     const aligned = Math.max(4, Math.ceil(byteSize / 4) * 4);
     const buf = this.device.createBuffer({ size: aligned, usage });
     this.allBuffers.push(buf);
@@ -171,7 +191,7 @@ export class WebGPUBackend implements InferenceBackend {
     return buf;
   }
 
-  private compilePipelines(): void {
+  private async compilePipelines(): Promise<void> {
     const sources: Record<string, string> = {
       [`mv_${GGMLType.Q4_K}`]: SHADER_MATVEC_Q4_K,
       [`mv_${GGMLType.Q5_K}`]: SHADER_MATVEC_Q5_K,
@@ -183,21 +203,33 @@ export class WebGPUBackend implements InferenceBackend {
       [`mv_${GGMLType.F16}`]: SHADER_MATVEC_F16,
       [`mv_${GGMLType.F32}`]: SHADER_MATVEC_F32,
       rmsnorm: SHADER_RMSNORM,
+      rmsnorm_inplace: SHADER_RMSNORM_INPLACE,
       rope_kv: SHADER_ROPE_AND_KV,
       gqa: SHADER_GQA_ATTENTION,
       swiglu: SHADER_SWIGLU,
       add: SHADER_ADD_INPLACE,
     };
 
-    for (const [name, code] of Object.entries(sources)) {
-      const module = this.device.createShaderModule({ label: `wirp_${name}`, code });
-      const pipeline = this.device.createComputePipeline({
-        label: `wirp_pipe_${name}`,
-        layout: 'auto',
-        compute: { module, entryPoint: 'main' },
-      });
-      this.pipelines.set(name, pipeline);
-    }
+    // Compile all shaders asynchronously and validate every single one so invalid
+    // pipelines throw immediately and trigger clean WASM fallback instead of silent garbage!
+    await Promise.all(
+      Object.entries(sources).map(async ([name, code]) => {
+        const module = this.device.createShaderModule({ label: `wirp_${name}`, code });
+        const info = await module.getCompilationInfo();
+        const errors = info.messages.filter((m) => m.type === 'error');
+        if (errors.length > 0) {
+          throw new Error(
+            `WGSL compilation failed for ${name}: ${errors.map((e) => `L${e.lineNum}: ${e.message}`).join('; ')}`,
+          );
+        }
+        const pipeline = await this.device.createComputePipelineAsync({
+          label: `wirp_pipe_${name}`,
+          layout: 'auto',
+          compute: { module, entryPoint: 'main' },
+        });
+        this.pipelines.set(name, pipeline);
+      }),
+    );
   }
 
   private getStaticUniform(key: string, data: ArrayBufferView): GPUBuffer {
@@ -226,10 +258,8 @@ export class WebGPUBackend implements InferenceBackend {
     });
 
     if (kind === TensorKind.TokenEmbd) {
-      // Keep compact host copy for instant O(hiddenSize) token row lookup
       this.tokEmbRaw = new Uint8Array(bytes);
       this.tokEmbType = qtype;
-      // Also upload to GPU in case embeddings are tied to lm_head
       this.tokEmbGpu = makeMat();
       return;
     }
@@ -293,35 +323,17 @@ export class WebGPUBackend implements InferenceBackend {
     }
   }
 
-  public async finalizeModel(): Promise<void> {
-    // If model has an explicit output head, free duplicate tokEmbGpu VRAM!
-    if (this.lmHead && this.tokEmbGpu) {
-      this.tokEmbGpu.buffer.destroy();
-      this.tokEmbGpu = null;
-    }
-    await this.device.queue.onSubmittedWorkDone();
-  }
-
-  public resetKvCache(): void {
-    // Positions are overwritten sequentially starting from pos = 0; nothing to zero!
-  }
-
-  private dispatchMatvec(
-    pass: GPUComputePassEncoder,
-    mat: GpuWeightMatrix,
-    xBuf: GPUBuffer,
-    yBuf: GPUBuffer,
-  ): void {
-    const pipe = this.pipelines.get(`mv_${mat.qtype}`);
-    if (!pipe) throw new Error(`No WebGPU shader for GGML type ${mat.qtype}`);
-
+  private buildMatvec(mat: GpuWeightMatrix, xBuf: GPUBuffer, yBuf: GPUBuffer): CompiledDispatch {
+    const pipeline = this.pipelines.get(`mv_${mat.qtype}`);
+    if (!pipeline) throw new Error(`No WebGPU shader for GGML type ${mat.qtype}`);
     const gridX = Math.min(mat.rows, MAX_GRID_X);
     const gridY = Math.ceil(mat.rows / gridX);
-    const uKey = `mv_${mat.rows}_${mat.cols}_${gridX}`;
-    const uBuf = this.getStaticUniform(uKey, new Uint32Array([mat.rows, mat.cols, gridX, 0]));
-
-    const bg = this.device.createBindGroup({
-      layout: pipe.getBindGroupLayout(0),
+    const uBuf = this.getStaticUniform(
+      `mv_${mat.rows}_${mat.cols}_${gridX}`,
+      new Uint32Array([mat.rows, mat.cols, gridX, 0]),
+    );
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: mat.buffer } },
         { binding: 1, resource: { buffer: xBuf } },
@@ -329,20 +341,10 @@ export class WebGPUBackend implements InferenceBackend {
         { binding: 3, resource: { buffer: uBuf } },
       ],
     });
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(gridX, gridY, 1);
+    return { pipeline, bindGroup, x: gridX, y: gridY };
   }
 
-  private dispatchRmsNorm(
-    pass: GPUComputePassEncoder,
-    xBuf: GPUBuffer,
-    wBuf: GPUBuffer,
-    outBuf: GPUBuffer,
-    n: number,
-    nHeads: number,
-  ): void {
-    const pipe = this.pipelines.get('rmsnorm')!;
+  private buildRmsNorm(xBuf: GPUBuffer, wBuf: GPUBuffer, outBuf: GPUBuffer, n: number, nHeads: number): CompiledDispatch {
     const uData = new ArrayBuffer(16);
     const u32 = new Uint32Array(uData);
     const f32 = new Float32Array(uData);
@@ -352,8 +354,22 @@ export class WebGPUBackend implements InferenceBackend {
     u32[3] = 0;
     const uBuf = this.getStaticUniform(`rms_${n}_${nHeads}`, new Uint8Array(uData));
 
-    const bg = this.device.createBindGroup({
-      layout: pipe.getBindGroupLayout(0),
+    if (xBuf === outBuf) {
+      const pipeline = this.pipelines.get('rmsnorm_inplace')!;
+      const bindGroup = this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: xBuf } },
+          { binding: 1, resource: { buffer: wBuf } },
+          { binding: 2, resource: { buffer: uBuf } },
+        ],
+      });
+      return { pipeline, bindGroup, x: nHeads, y: 1 };
+    }
+
+    const pipeline = this.pipelines.get('rmsnorm')!;
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: xBuf } },
         { binding: 1, resource: { buffer: wBuf } },
@@ -361,51 +377,136 @@ export class WebGPUBackend implements InferenceBackend {
         { binding: 3, resource: { buffer: uBuf } },
       ],
     });
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(nHeads, 1, 1);
+    return { pipeline, bindGroup, x: nHeads, y: 1 };
   }
 
-  private dispatchAdd(
-    pass: GPUComputePassEncoder,
-    dstBuf: GPUBuffer,
-    srcBuf: GPUBuffer,
-    n: number,
-  ): void {
-    const pipe = this.pipelines.get('add')!;
+  private buildAdd(dstBuf: GPUBuffer, srcBuf: GPUBuffer, n: number): CompiledDispatch {
+    const pipeline = this.pipelines.get('add')!;
     const uBuf = this.getStaticUniform(`add_${n}`, new Uint32Array([n, 0, 0, 0]));
-    const bg = this.device.createBindGroup({
-      layout: pipe.getBindGroupLayout(0),
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: dstBuf } },
         { binding: 1, resource: { buffer: srcBuf } },
         { binding: 2, resource: { buffer: uBuf } },
       ],
     });
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(n / 64), 1, 1);
+    return { pipeline, bindGroup, x: Math.ceil(n / 64), y: 1 };
   }
 
-  private dispatchSwiGLU(
-    pass: GPUComputePassEncoder,
-    gateBuf: GPUBuffer,
-    upBuf: GPUBuffer,
-    n: number,
-  ): void {
-    const pipe = this.pipelines.get('swiglu')!;
+  private buildSwiGLU(gateBuf: GPUBuffer, upBuf: GPUBuffer, n: number): CompiledDispatch {
+    const pipeline = this.pipelines.get('swiglu')!;
     const uBuf = this.getStaticUniform(`swiglu_${n}`, new Uint32Array([n, 0, 0, 0]));
-    const bg = this.device.createBindGroup({
-      layout: pipe.getBindGroupLayout(0),
+    const bindGroup = this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: gateBuf } },
         { binding: 1, resource: { buffer: upBuf } },
         { binding: 2, resource: { buffer: uBuf } },
       ],
     });
-    pass.setPipeline(pipe);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(n / 64), 1, 1);
+    return { pipeline, bindGroup, x: Math.ceil(n / 64), y: 1 };
+  }
+
+  public async finalizeModel(): Promise<void> {
+    if (this.lmHead && this.tokEmbGpu) {
+      this.tokEmbGpu.buffer.destroy();
+      this.tokEmbGpu = null;
+    }
+
+    // Pre-build EVERY bind group once so forward() does ZERO allocations!
+    const cfg = this.config;
+    const qDim = cfg.nHeads * cfg.headDim;
+    const kvDim = cfg.nKvHeads * cfg.headDim;
+    const ropePipe = this.pipelines.get('rope_kv')!;
+    const gqaPipe = this.pipelines.get('gqa')!;
+    const ropeWorkgroups = Math.ceil(Math.max((cfg.nHeads * cfg.rotaryDim) / 2, kvDim) / 64);
+
+    this.bodyDispatches = [];
+    for (let l = 0; l < cfg.nLayers; l++) {
+      const layer = this.layers[l];
+      this.bodyDispatches.push(
+        this.buildRmsNorm(this.bufX, layer.attnNorm!, this.bufXb, cfg.hiddenSize, 1),
+        this.buildMatvec(layer.wq!, this.bufXb, this.bufQ),
+      );
+      if (layer.bq) this.bodyDispatches.push(this.buildAdd(this.bufQ, layer.bq, qDim));
+
+      this.bodyDispatches.push(this.buildMatvec(layer.wk!, this.bufXb, this.bufK));
+      if (layer.bk) this.bodyDispatches.push(this.buildAdd(this.bufK, layer.bk, kvDim));
+
+      this.bodyDispatches.push(this.buildMatvec(layer.wv!, this.bufXb, this.bufV));
+      if (layer.bv) this.bodyDispatches.push(this.buildAdd(this.bufV, layer.bv, kvDim));
+
+      if (layer.qNorm) {
+        this.bodyDispatches.push(
+          this.buildRmsNorm(this.bufQ, layer.qNorm, this.bufQ, cfg.headDim, cfg.nHeads),
+        );
+      }
+      if (layer.kNorm) {
+        this.bodyDispatches.push(
+          this.buildRmsNorm(this.bufK, layer.kNorm, this.bufK, cfg.headDim, cfg.nKvHeads),
+        );
+      }
+
+      this.bodyDispatches.push({
+        pipeline: ropePipe,
+        bindGroup: this.device.createBindGroup({
+          layout: ropePipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.bufQ } },
+            { binding: 1, resource: { buffer: this.bufK } },
+            { binding: 2, resource: { buffer: this.bufV } },
+            { binding: 3, resource: { buffer: layer.kCache! } },
+            { binding: 4, resource: { buffer: layer.vCache! } },
+            { binding: 5, resource: { buffer: this.ropeUniform } },
+          ],
+        }),
+        x: ropeWorkgroups,
+        y: 1,
+      });
+
+      this.bodyDispatches.push({
+        pipeline: gqaPipe,
+        bindGroup: this.device.createBindGroup({
+          layout: gqaPipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.bufQ } },
+            { binding: 1, resource: { buffer: layer.kCache! } },
+            { binding: 2, resource: { buffer: layer.vCache! } },
+            { binding: 3, resource: { buffer: this.bufXb2 } },
+            { binding: 4, resource: { buffer: this.bufScores } },
+            { binding: 5, resource: { buffer: this.gqaUniform } },
+          ],
+        }),
+        x: cfg.nHeads,
+        y: 1,
+      });
+
+      this.bodyDispatches.push(
+        this.buildMatvec(layer.wo!, this.bufXb2, this.bufXb),
+        this.buildAdd(this.bufX, this.bufXb, cfg.hiddenSize),
+        this.buildRmsNorm(this.bufX, layer.ffnNorm!, this.bufXb, cfg.hiddenSize, 1),
+        this.buildMatvec(layer.wGate!, this.bufXb, this.bufHb),
+        this.buildMatvec(layer.wUp!, this.bufXb, this.bufHb2),
+        this.buildSwiGLU(this.bufHb, this.bufHb2, cfg.intermediateSize),
+        this.buildMatvec(layer.wDown!, this.bufHb, this.bufXb),
+        this.buildAdd(this.bufX, this.bufXb, cfg.hiddenSize),
+      );
+    }
+
+    this.headDispatches = [
+      this.buildRmsNorm(this.bufX, this.outputNorm, this.bufXb, cfg.hiddenSize, 1),
+    ];
+    const head = this.lmHead ?? this.tokEmbGpu;
+    if (head) {
+      this.headDispatches.push(this.buildMatvec(head, this.bufXb, this.bufLogits));
+    }
+
+    await this.device.queue.onSubmittedWorkDone();
+  }
+
+  public resetKvCache(): void {
+    // Positions overwrite sequentially starting from pos = 0.
   }
 
   public async forward(
@@ -416,10 +517,8 @@ export class WebGPUBackend implements InferenceBackend {
     const cfg = this.config;
     const posClamped = Math.min(pos, cfg.contextLength - 1);
     const seqLen = posClamped + 1;
-    const qDim = cfg.nHeads * cfg.headDim;
-    const kvDim = cfg.nKvHeads * cfg.headDim;
 
-    // 1. Dequantize single embedding row on host (~5 microseconds) -> upload to GPU bufX
+    // 1. Dequantize single embedding row on host -> upload to GPU bufX
     if (this.tokEmbRaw) {
       dequantizeRowJS(this.tokEmbType, this.tokEmbRaw, tokenId, cfg.hiddenSize, this.hostEmbRow);
       this.device.queue.writeBuffer(
@@ -431,7 +530,7 @@ export class WebGPUBackend implements InferenceBackend {
       );
     }
 
-    // Prepare per-step RoPE + GQA uniform buffers
+    // 2. Update per-step RoPE & GQA uniforms
     const ropeData = new ArrayBuffer(32);
     const ropeU32 = new Uint32Array(ropeData);
     const ropeF32 = new Float32Array(ropeData);
@@ -454,105 +553,26 @@ export class WebGPUBackend implements InferenceBackend {
     gqaU32[4] = cfg.contextLength;
     gqaF32[5] = 1.0 / Math.sqrt(cfg.headDim);
 
-    if (this.perStepUniforms.length < 2) {
-      this.perStepUniforms.push(
-        this.createBuf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
-        this.createBuf(32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
-      );
-    }
-    const ropeUniform = this.perStepUniforms[0];
-    const gqaUniform = this.perStepUniforms[1];
-    this.device.queue.writeBuffer(ropeUniform, 0, ropeData);
-    this.device.queue.writeBuffer(gqaUniform, 0, gqaData);
+    this.device.queue.writeBuffer(this.ropeUniform, 0, ropeData);
+    this.device.queue.writeBuffer(this.gqaUniform, 0, gqaData);
 
-    const ropePipe = this.pipelines.get('rope_kv')!;
-    const gqaPipe = this.pipelines.get('gqa')!;
-    const ropeWorkgroups = Math.ceil(
-      Math.max((cfg.nHeads * cfg.rotaryDim) / 2, kvDim) / 64,
-    );
-
-    // 2. Encode the ENTIRE transformer in ONE command buffer!
+    // 3. Replay pre-compiled dispatch graph in ONE GPU command submission!
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
 
-    for (let l = 0; l < cfg.nLayers; l++) {
-      const layer = this.layers[l];
-
-      // Pre-attention RMSNorm
-      this.dispatchRmsNorm(pass, this.bufX, layer.attnNorm!, this.bufXb, cfg.hiddenSize, 1);
-
-      // Q, K, V projections
-      this.dispatchMatvec(pass, layer.wq!, this.bufXb, this.bufQ);
-      if (layer.bq) this.dispatchAdd(pass, this.bufQ, layer.bq, qDim);
-
-      this.dispatchMatvec(pass, layer.wk!, this.bufXb, this.bufK);
-      if (layer.bk) this.dispatchAdd(pass, this.bufK, layer.bk, kvDim);
-
-      this.dispatchMatvec(pass, layer.wv!, this.bufXb, this.bufV);
-      if (layer.bv) this.dispatchAdd(pass, this.bufV, layer.bv, kvDim);
-
-      // Optional QK-Norm (Qwen3)
-      if (layer.qNorm) {
-        this.dispatchRmsNorm(pass, this.bufQ, layer.qNorm, this.bufQ, cfg.headDim, cfg.nHeads);
-      }
-      if (layer.kNorm) {
-        this.dispatchRmsNorm(pass, this.bufK, layer.kNorm, this.bufK, cfg.headDim, cfg.nKvHeads);
-      }
-
-      // Fused RoPE + KV cache store
-      const ropeBg = this.device.createBindGroup({
-        layout: ropePipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.bufQ } },
-          { binding: 1, resource: { buffer: this.bufK } },
-          { binding: 2, resource: { buffer: this.bufV } },
-          { binding: 3, resource: { buffer: layer.kCache! } },
-          { binding: 4, resource: { buffer: layer.vCache! } },
-          { binding: 5, resource: { buffer: ropeUniform } },
-        ],
-      });
-      pass.setPipeline(ropePipe);
-      pass.setBindGroup(0, ropeBg);
-      pass.dispatchWorkgroups(ropeWorkgroups, 1, 1);
-
-      // GQA Attention
-      const gqaBg = this.device.createBindGroup({
-        layout: gqaPipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.bufQ } },
-          { binding: 1, resource: { buffer: layer.kCache! } },
-          { binding: 2, resource: { buffer: layer.vCache! } },
-          { binding: 3, resource: { buffer: this.bufXb2 } },
-          { binding: 4, resource: { buffer: gqaUniform } },
-        ],
-      });
-      pass.setPipeline(gqaPipe);
-      pass.setBindGroup(0, gqaBg);
-      pass.dispatchWorkgroups(cfg.nHeads, 1, 1);
-
-      // Output projection + residual
-      this.dispatchMatvec(pass, layer.wo!, this.bufXb2, this.bufXb);
-      this.dispatchAdd(pass, this.bufX, this.bufXb, cfg.hiddenSize);
-
-      // Pre-FFN RMSNorm
-      this.dispatchRmsNorm(pass, this.bufX, layer.ffnNorm!, this.bufXb, cfg.hiddenSize, 1);
-
-      // SwiGLU FFN
-      this.dispatchMatvec(pass, layer.wGate!, this.bufXb, this.bufHb);
-      this.dispatchMatvec(pass, layer.wUp!, this.bufXb, this.bufHb2);
-      this.dispatchSwiGLU(pass, this.bufHb, this.bufHb2, cfg.intermediateSize);
-
-      // Down projection + residual
-      this.dispatchMatvec(pass, layer.wDown!, this.bufHb, this.bufXb);
-      this.dispatchAdd(pass, this.bufX, this.bufXb, cfg.hiddenSize);
+    for (let i = 0; i < this.bodyDispatches.length; i++) {
+      const d = this.bodyDispatches[i];
+      pass.setPipeline(d.pipeline);
+      pass.setBindGroup(0, d.bindGroup);
+      pass.dispatchWorkgroups(d.x, d.y, 1);
     }
 
-    // 3. Final RMSNorm + LM Head (only when logits are needed!)
     if (computeLogits) {
-      this.dispatchRmsNorm(pass, this.bufX, this.outputNorm, this.bufXb, cfg.hiddenSize, 1);
-      const head = this.lmHead ?? this.tokEmbGpu;
-      if (head) {
-        this.dispatchMatvec(pass, head, this.bufXb, this.bufLogits);
+      for (let i = 0; i < this.headDispatches.length; i++) {
+        const d = this.headDispatches[i];
+        pass.setPipeline(d.pipeline);
+        pass.setBindGroup(0, d.bindGroup);
+        pass.dispatchWorkgroups(d.x, d.y, 1);
       }
     }
 
@@ -592,7 +612,8 @@ export class WebGPUBackend implements InferenceBackend {
     }
     this.allBuffers = [];
     this.uniformCache.clear();
-    this.perStepUniforms = [];
+    this.bodyDispatches = [];
+    this.headDispatches = [];
     this.tokEmbRaw = null;
     this.device?.destroy();
   }

@@ -88,7 +88,65 @@ const res = await engine.chat(
 console.log(`\n${res.stats.decodeTokPerSec.toFixed(1)} tok/s on ${res.stats.deviceLabel}`);
 ```
 
-### 2. Run the Interactive Browser Chat & Benchmark Studio
+### 2. Use in a Plain Static HTML Site (No Build Step)
+
+WIRP works directly in any static HTML site (GitHub Pages, Netlify, Cloudflare Pages, or `python -m http.server`) with zero bundler or runtime dependencies.
+
+**Step 1 — Build & copy the 4 runtime files (~358 KB total)** from `dist/` (after `pnpm run build`):
+
+```text
+your-site/
+├── index.html
+├── coi-sw.js                         # optional: from public/coi-sw.js (enables multi-thread CPU on GitHub Pages)
+└── vendor/wirp/
+    ├── wirp.js                       # from dist/wirp.js
+    ├── assets/wasm-worker-*.js       # from dist/assets/wasm-worker-*.js
+    └── wasm/
+        ├── wirp_simd.wasm            # from dist/wasm/wirp_simd.wasm
+        └── wirp_scalar.wasm          # from dist/wasm/wirp_scalar.wasm
+```
+
+**Step 2 — Import as an ES module in `index.html`:**
+
+```html
+<!doctype html>
+<html>
+  <body>
+    <pre id="out">Loading model...</pre>
+    <script type="module">
+      import { createWirpEngine, detectCapabilities } from './vendor/wirp/wirp.js';
+
+      // Optional: unlock SharedArrayBuffer multi-threading on static hosts (GitHub Pages)
+      if (!window.crossOriginIsolated && window.isSecureContext && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.register('./coi-sw.js').catch(() => {});
+      }
+
+      const out = document.getElementById('out');
+      const caps = await detectCapabilities();
+      const engine = createWirpEngine();
+
+      await engine.loadModel(
+        'klyce-ai/Klyce-300M-Instruct:Klyce-300M-Instruct-Q4_K_M.gguf',
+        {
+          backend: 'auto', // WebGPU -> WASM SIMD Multi-Thread -> WASM SIMD -> WASM Scalar
+          wasmUrl: `./vendor/wirp/wasm/${caps.wasmSimd ? 'wirp_simd.wasm' : 'wirp_scalar.wasm'}`,
+          onProgress: (p) => (out.textContent = `${p.phase}: ${Math.round(p.percent)}%`),
+        },
+      );
+
+      out.textContent = '';
+      await engine.chat(
+        [{ role: 'user', content: 'Hello! Who are you?' }],
+        { maxTokens: 128, onToken: (piece) => (out.textContent += piece) },
+      );
+    </script>
+  </body>
+</html>
+```
+
+> **Note:** Static HTML must be served over `http://localhost` or `https://` (not `file://`), because browsers restrict ES modules, WebAssembly streaming, and OPFS on `file://` URLs.
+
+### 3. Run the Interactive Browser Chat & Benchmark Studio
 
 ```bash
 # Prerequisites: Node 20+, pnpm, and Rust (`rustup target add wasm32-unknown-unknown`)
@@ -99,7 +157,7 @@ pnpm run dev
 
 Open **`http://localhost:5173`** to chat, switch backends (`WebGPU`, `WASM SIMD Multi-Thread`, `WASM SIMD`, `WASM Scalar`), load Hugging Face presets (including **Klyce-300M-Instruct**, **SmolLM2-135M/360M**, **Qwen2.5-0.5B**, **Qwen3-0.6B**, **Llama-3.2-1B**) or drag-and-drop local `.gguf` files.
 
-### 3. Deploy to GitHub Pages
+### 4. Deploy to GitHub Pages
 
 This repository includes [`.github/workflows/pages.yml`](.github/workflows/pages.yml) and a built-in Cross-Origin Isolation Service Worker ([`public/coi-sw.js`](public/coi-sw.js)) so `SharedArrayBuffer` multi-threading works automatically on GitHub Pages:
 

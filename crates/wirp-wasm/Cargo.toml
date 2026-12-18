@@ -1,0 +1,15 @@
+[package]
+name = "wirp-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "WIRP (WebInferenceRapidProtocol) WASM SIMD128 + Scalar Q4_K_M inference core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

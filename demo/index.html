@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WIRP — WebInferenceRapidProtocol</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="logo">⚡ WIRP</div>
+          <div class="subtitle">WebInferenceRapidProtocol</div>
+        </div>
+
+        <section class="card">
+          <h3>Hardware & Runtime</h3>
+          <div id="caps-list" class="caps-grid">Detecting...</div>
+        </section>
+
+        <section class="card">
+          <h3>Model (GGUF Q4_K_M)</h3>
+          <label class="field">
+            <span>Preset Hugging Face Model</span>
+            <select id="preset-select"></select>
+          </label>
+          <label class="field">
+            <span>Custom HF (`owner/repo:file.gguf`) or URL</span>
+            <input id="custom-url" type="text" placeholder="bartowski/SmolLM2-360M-Instruct-GGUF:..." />
+          </label>
+          <label class="field">
+            <span>Or Load Local `.gguf` File</span>
+            <input id="local-file" type="file" accept=".gguf" />
+          </label>
+          <div class="row-2">
+            <label class="field">
+              <span>Backend</span>
+              <select id="backend-select">
+                <option value="auto">Auto (Fastest)</option>
+                <option value="webgpu">WebGPU</option>
+                <option value="wasm-simd-mt">WASM SIMD Multi-Thread</option>
+                <option value="wasm-simd">WASM SIMD Single-Thread</option>
+                <option value="wasm-scalar">WASM Scalar (Old Phones)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Context Len</span>
+              <select id="ctx-select">
+                <option value="1024">1024</option>
+                <option value="2048" selected>2048</option>
+                <option value="4096">4096</option>
+              </select>
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="load-btn" class="btn primary">Load Model</button>
+            <button id="clear-cache-btn" class="btn ghost" title="Clear OPFS cached models">Clear Cache</button>
+          </div>
+          <div id="progress-wrap" class="progress-wrap hidden">
+            <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+            <div id="progress-text" class="progress-text">Idle</div>
+          </div>
+        </section>
+
+        <section class="card">
+          <h3>Sampling</h3>
+          <div class="row-2">
+            <label class="field">
+              <span>Temp <b id="temp-val">0.7</b></span>
+              <input id="temp-input" type="range" min="0" max="1.5" step="0.05" value="0.7" />
+            </label>
+            <label class="field">
+              <span>Max Tokens</span>
+              <input id="max-tokens-input" type="number" min="16" max="2048" value="256" />
+            </label>
+          </div>
+        </section>
+
+        <section class="card metrics-card">
+          <h3>Live Telemetry</h3>
+          <div class="metrics-grid">
+            <div class="metric">
+              <span class="m-label">Decode</span>
+              <span id="m-decode" class="m-value">—</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">Prefill</span>
+              <span id="m-prefill" class="m-value">—</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">TTFT</span>
+              <span id="m-ttft" class="m-value">—</span>
+            </div>
+            <div class="metric">
+              <span class="m-label">Load Time</span>
+              <span id="m-load" class="m-value">—</span>
+            </div>
+          </div>
+          <div id="m-backend" class="m-backend">No model loaded</div>
+        </section>
+      </aside>
+
+      <main class="chat-pane">
+        <header class="chat-header">
+          <div>
+            <h1 id="model-title">WIRP Inference Studio</h1>
+            <p id="model-subtitle">Load a Q4_K_M GGUF model to chat directly in your browser (WebGPU or WASM SIMD128).</p>
+          </div>
+          <div class="header-actions">
+            <button id="bench-btn" class="btn ghost" disabled>Run Benchmark</button>
+            <button id="reset-btn" class="btn ghost" disabled>New Chat</button>
+          </div>
+        </header>
+
+        <div id="messages" class="messages">
+          <div class="msg system">
+            <strong>Ready.</strong> Select a Hugging Face Q4_K_M preset (like <code>Klyce-300M-Instruct</code> — 182 MB) or drop a local <code>.gguf</code> file on the left, then click <b>Load Model</b>. Models are cached in OPFS for instant reloads.
+          </div>
+        </div>
+
+        <form id="chat-form" class="composer">
+          <textarea
+            id="prompt-input"
+            rows="2"
+            placeholder="Load a model first, then ask anything..."
+            disabled
+          ></textarea>
+          <button id="send-btn" type="submit" class="btn primary" disabled>Send</button>
+          <button id="stop-btn" type="button" class="btn danger hidden">Stop</button>
+        </form>
+      </main>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

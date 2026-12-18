@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust & wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM binaries (SIMD128 + Scalar)
+        run: pnpm run build:wasm
+
+      - name: Run Rust unit tests
+        run: pnpm run test:rust
+
+      - name: Run TypeScript typecheck
+        run: pnpm run typecheck
+
+      - name: Run Vitest suite (GGUF, Tokenizer, WASM SIMD/Scalar E2E)
+        run: pnpm run test:js
+
+      - name: Build library & browser demo
+        run: |
+          pnpm run build:lib
+          pnpm run build:demo

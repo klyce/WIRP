@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-demo/
+crates/wirp-wasm/target/
+public/wasm/*.wasm
+*.log
+.DS_Store

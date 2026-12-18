@@ -1,0 +1,67 @@
+{
+  "name": "wirp",
+  "version": "0.1.0",
+  "description": "WebInferenceRapidProtocol — High-performance from-scratch GGUF Q4_K_M LLM inference engine for WebGPU and WASM SIMD128",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/wirp.js",
+  "module": "./dist/wirp.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/wirp.js"
+    },
+    "./wasm/wirp_simd.wasm": "./dist/wasm/wirp_simd.wasm",
+    "./wasm/wirp_scalar.wasm": "./dist/wasm/wirp_scalar.wasm"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:types": "tsc -p tsconfig.build.json",
+    "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.build.json",
+    "build:demo": "vite build",
+    "build": "node scripts/build-wasm.mjs && vite build --config vite.lib.config.ts && tsc -p tsconfig.build.json",
+    "dev": "vite",
+    "preview": "vite preview",
+    "bench": "node scripts/bench-gguf.mjs",
+    "test:rust": "cargo test --manifest-path crates/wirp-wasm/Cargo.toml",
+    "test:js": "vitest run",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "gguf",
+    "llm",
+    "wasm",
+    "webgpu",
+    "q4_k_m",
+    "ai",
+    "inference",
+    "simd",
+    "local-ai",
+    "browser-llm"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/klyce/WIRP.git"
+  },
+  "homepage": "https://github.com/klyce/WIRP#readme",
+  "bugs": {
+    "url": "https://github.com/klyce/WIRP/issues"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.64",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.1"
+  }
+}

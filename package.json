@@ -1,7 +1,6 @@
 {
   "name": "wirp",
   "version": "0.1.0",
-  "packageManager": "pnpm@12.26.0",
   "description": "WebInferenceRapidProtocol — High-performance from-scratch GGUF Q4_K_M LLM inference engine for WebGPU and WASM SIMD128",
   "type": "module",
   "sideEffects": false,

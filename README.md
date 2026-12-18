@@ -92,12 +92,47 @@ console.log(`\n${res.stats.decodeTokPerSec.toFixed(1)} tok/s on ${res.stats.devi
 
 WIRP works directly in any static HTML site (GitHub Pages, Netlify, Cloudflare Pages, or `python -m http.server`) with zero bundler or runtime dependencies.
 
-**Step 1 — Build & copy the 4 runtime files (~358 KB total)** from `dist/` (after `pnpm run build`):
+#### Option A — Direct via jsDelivr CDN (zero download)
+
+```html
+<!doctype html>
+<html>
+  <body>
+    <pre id="out">Loading model...</pre>
+    <script type="module">
+      import { createWirpEngine, detectCapabilities } from 'https://cdn.jsdelivr.net/gh/klyce/WIRP@main/dist/wirp.js';
+
+      const out = document.getElementById('out');
+      const caps = await detectCapabilities();
+      const engine = createWirpEngine();
+
+      await engine.loadModel(
+        'klyce-ai/Klyce-300M-Instruct:Klyce-300M-Instruct-Q4_K_M.gguf',
+        {
+          backend: 'auto', // WebGPU -> WASM SIMD -> WASM Scalar
+          wasmUrl: `https://cdn.jsdelivr.net/gh/klyce/WIRP@main/dist/wasm/${caps.wasmSimd ? 'wirp_simd.wasm' : 'wirp_scalar.wasm'}`,
+          onProgress: (p) => (out.textContent = `${p.phase}: ${Math.round(p.percent)}%`),
+        },
+      );
+
+      out.textContent = '';
+      await engine.chat(
+        [{ role: 'user', content: 'Hello! Who are you?' }],
+        { maxTokens: 128, onToken: (piece) => (out.textContent += piece) },
+      );
+    </script>
+  </body>
+</html>
+```
+
+#### Option B — Self-hosted (enables multi-thread CPU Web Workers)
+
+Copy the prebuilt files directly from [`dist/`](dist/) in this repo (~358 KB total):
 
 ```text
 your-site/
 ├── index.html
-├── coi-sw.js                         # optional: from public/coi-sw.js (enables multi-thread CPU on GitHub Pages)
+├── coi-sw.js                         # optional: from dist/coi-sw.js (enables multi-thread CPU on GitHub Pages)
 └── vendor/wirp/
     ├── wirp.js                       # from dist/wirp.js
     ├── assets/wasm-worker-*.js       # from dist/assets/wasm-worker-*.js
@@ -106,7 +141,7 @@ your-site/
         └── wirp_scalar.wasm          # from dist/wasm/wirp_scalar.wasm
 ```
 
-**Step 2 — Import as an ES module in `index.html`:**
+Then import `./vendor/wirp/wirp.js` in `index.html`:
 
 ```html
 <!doctype html>

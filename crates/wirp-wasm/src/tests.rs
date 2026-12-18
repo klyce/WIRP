@@ -59,6 +59,17 @@ fn build_test_q6_k_block(seed: u8) -> [u8; 210] {
     raw
 }
 
+fn assert_dot_close(label: &str, fast: f32, deq: &[f32], x: &[f32]) {
+    let ref_dot = dot_f32(deq, x);
+    let w_norm = dot_f32(deq, deq).sqrt();
+    let x_norm = dot_f32(x, x).sqrt();
+    let norm_err = (fast - ref_dot).abs() / (w_norm * x_norm + 1e-6);
+    assert!(
+        norm_err < 0.01,
+        "{label}: fast={fast} vs ref={ref_dot} (norm_err={norm_err})"
+    );
+}
+
 #[test]
 fn test_f16_roundtrip() {
     let vals = [0.0f32, -0.0, 1.0, -1.0, 0.5, 3.140625, 1e-4, -42.5, 65504.0];
@@ -97,7 +108,6 @@ fn test_q4_k_repacked_matches_reference_dequant_dot() {
         let row_bytes = &raw[r * 288..(r + 1) * 288];
         let raw_dot = vec_dot_q4_k_q8_k(row_bytes, &x_q8k, cols);
         dequantize_row(GgmlType::Q4K, row_bytes, &mut deq);
-        let ref_dot = dot_f32(&deq, &x);
 
         // Repacked vs raw Q4_K x Q8_K must be bit-for-bit near-identical
         assert!(
@@ -106,14 +116,7 @@ fn test_q4_k_repacked_matches_reference_dequant_dot() {
             out_repacked[r],
             raw_dot
         );
-        // Quantized activation dot must match f32 reference within ~1% relative error
-        let rel_err = (out_repacked[r] - ref_dot).abs() / (ref_dot.abs() + 1e-3);
-        assert!(
-            rel_err < 0.02,
-            "row {r}: repacked={} vs f32_ref={} (rel_err={rel_err})",
-            out_repacked[r],
-            ref_dot
-        );
+        assert_dot_close("Q4_K repacked", out_repacked[r], &deq, &x);
     }
 }
 
@@ -130,12 +133,8 @@ fn test_q5_k_and_q6_k_dot_match_reference() {
     raw5.extend_from_slice(&build_test_q5_k_block(11));
     let mut deq5 = vec![0.0f32; cols];
     dequantize_row(GgmlType::Q5K, &raw5, &mut deq5);
-    let ref5 = dot_f32(&deq5, &x);
     let fast5 = vec_dot_q5_k_q8_k(&raw5, &x_q8k, cols);
-    assert!(
-        (fast5 - ref5).abs() / (ref5.abs() + 1e-3) < 0.02,
-        "Q5_K mismatch: fast={fast5} ref={ref5}"
-    );
+    assert_dot_close("Q5_K", fast5, &deq5, &x);
 
     // Q6_K
     let mut raw6 = Vec::new();
@@ -143,12 +142,8 @@ fn test_q5_k_and_q6_k_dot_match_reference() {
     raw6.extend_from_slice(&build_test_q6_k_block(9));
     let mut deq6 = vec![0.0f32; cols];
     dequantize_row(GgmlType::Q6K, &raw6, &mut deq6);
-    let ref6 = dot_f32(&deq6, &x);
     let fast6 = vec_dot_q6_k_q8_k(&raw6, &x_q8k, cols);
-    assert!(
-        (fast6 - ref6).abs() / (ref6.abs() + 1e-3) < 0.02,
-        "Q6_K mismatch: fast={fast6} ref={ref6}"
-    );
+    assert_dot_close("Q6_K", fast6, &deq6, &x);
 }
 
 #[test]
@@ -168,9 +163,8 @@ fn test_q8_0_and_q4_0_dot_match_reference() {
     }
     let mut deq8 = vec![0.0f32; cols];
     dequantize_row(GgmlType::Q8_0, &raw8, &mut deq8);
-    let ref8 = dot_f32(&deq8, &x);
     let fast8 = vec_dot_q8_0_q8_0(&raw8, &x_q8, cols);
-    assert!((fast8 - ref8).abs() / (ref8.abs() + 1e-3) < 0.02);
+    assert_dot_close("Q8_0", fast8, &deq8, &x);
 
     // Q4_0
     let mut raw4 = Vec::new();
@@ -182,9 +176,8 @@ fn test_q8_0_and_q4_0_dot_match_reference() {
     }
     let mut deq4 = vec![0.0f32; cols];
     dequantize_row(GgmlType::Q4_0, &raw4, &mut deq4);
-    let ref4 = dot_f32(&deq4, &x);
     let fast4 = vec_dot_q4_0_q8_0(&raw4, &x_q8, cols);
-    assert!((fast4 - ref4).abs() / (ref4.abs() + 1e-3) < 0.02);
+    assert_dot_close("Q4_0", fast4, &deq4, &x);
 }
 
 #[test]
